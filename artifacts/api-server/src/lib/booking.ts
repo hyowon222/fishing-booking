@@ -37,6 +37,8 @@ export type BookingConfig = {
   groupId?: string; // 여러 날짜를 한 번에 시작했을 때 같은 값
   stopOthersOnSuccess?: boolean; // 하나 준비되면 같은 묶음의 나머지 작업을 중지
   submit?: boolean; // true: 자리를 잡으면 실제로 제출 / 아니면 테스트 모드(제출 안 함)
+  sunsangLoginId?: string; // 선상24 이메일 로그인 아이디 (로그·응답에 남기지 않음)
+  sunsangLoginPassword?: string; // 선상24 비밀번호 (로그·응답·브라우저 저장소에 남기지 않음)
 };
 
 export type JobStatus = "waiting" | "polling" | "submitting" | "done" | "failed" | "stopped";
@@ -246,11 +248,32 @@ export class Session {
   private cookieHeader() {
     return [...this.jar].map(([k, v]) => `${k}=${v}`).join("; ");
   }
+  exportCookies(): [string, string][] {
+    return [...this.jar.entries()];
+  }
+  importCookies(entries: [string, string][]) {
+    for (const [k, v] of entries) {
+      if (k && v && v.toLowerCase() !== "deleted") this.jar.set(k, v);
+    }
+  }
   private store(setCookies: string[]) {
     for (const sc of setCookies) {
-      const [pair] = sc.split(";");
-      const eq = pair.indexOf("=");
-      if (eq > 0) this.jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      const parts = sc.split(";");
+      const eq = parts[0].indexOf("=");
+      if (eq <= 0) continue;
+      const name = parts[0].slice(0, eq).trim();
+      const value = parts[0].slice(eq + 1).trim();
+      const attrs = parts.slice(1).join(";");
+      const maxAgeMatch = /\bmax-age\s*=\s*(-?\d+)/i.exec(attrs);
+      const expMatch = /\bexpires\s*=\s*([^;]+)/i.exec(attrs);
+      const expTime = expMatch ? Date.parse(expMatch[1].trim()) : NaN;
+      const expired =
+        value === "" ||
+        value.toLowerCase() === "deleted" ||
+        (maxAgeMatch !== null && Number(maxAgeMatch[1]) <= 0) ||
+        (Number.isFinite(expTime) && expTime <= Date.now());
+      if (expired) this.jar.delete(name);
+      else this.jar.set(name, value);
     }
   }
 
@@ -1159,6 +1182,13 @@ export function validateConfigs(raw: any): BookingConfig[] {
     if (!/^\d{3}\d{3,4}\d{4}$/.test(ph.replace(/\D/g, ""))) throw new Error(`${date} 예약자 휴대폰 번호가 올바르지 않습니다`);
     return { name: n, phone: ph };
   };
+  const rawSunId = typeof raw?.sunsangLoginId === "string" ? raw.sunsangLoginId.trim() : "";
+  const rawSunPw = typeof raw?.sunsangLoginPassword === "string" ? raw.sunsangLoginPassword : "";
+  const envSunId = (process.env.SUNSANG24_ID ?? "").trim();
+  const envSunPw = process.env.SUNSANG24_PASSWORD ?? "";
+  const sunsangLoginId = rawSunId || (!rawSunPw ? envSunId : "") || undefined;
+  const sunsangLoginPassword =
+    rawSunPw || (sunsangLoginId && sunsangLoginId === envSunId ? envSunPw : "") || undefined;
   return dates.map((date) => ({
     baseUrl: base,
     date,
@@ -1177,6 +1207,8 @@ export function validateConfigs(raw: any): BookingConfig[] {
     groupId,
     stopOthersOnSuccess: Boolean(raw?.stopOthersOnSuccess) && dates.length > 1,
     submit: raw?.submit === true,
+    sunsangLoginId,
+    sunsangLoginPassword,
   }));
 }
 
@@ -1439,9 +1471,124 @@ export function sunsangSternOrder(seats: number[], total: number, sternSide: "ri
   });
 }
 
+const SUNSANG_COOKIE_TTL_MS = 10 * 60_000;
+const sunsangCookieCache = new Map<string, { cookies: [string, string][]; expiresAt: number }>();
+const sunsangLoginInflight = new Map<string, Promise<[string, string][]>>();
+
+function sunsangLoginBase(baseUrl: string): string {
+  const testLogin = process.env.BOOKING_TEST_LOGIN_BASE;
+  if (testLogin) {
+    try {
+      return new URL(testLogin).origin;
+    } catch {
+      /* 무시 */
+    }
+  }
+  if (process.env.BOOKING_TEST_BASE && baseUrl === process.env.BOOKING_TEST_BASE) return baseUrl;
+  return "https://app.sunsang24.com";
+}
+
+function sunsangCredKey(loginBase: string, id: string, pw: string): string {
+  return crypto.createHash("sha256").update(`${loginBase}\0${id}\0${pw}`).digest("hex");
+}
+
+function needsSunsangLogin(html: string, form: { fields: FormField[] } | null, finalUrl = ""): boolean {
+  if (/\/user\/login(?:[/?#]|$)/i.test(finalUrl)) return true;
+  if (/class=["'][^"']*btn_payment[^"']*["'][^>]*>[^<]*로그인\s*후\s*예약하기/i.test(html)) return true;
+  if (/href=["']https?:\/\/[^"']*\/user\/login(?:\?[^"']*)?["'][^>]*>[^<]*로그인/i.test(html)) return true;
+  if (form && !form.fields.some((f) => f.name === "name") && /로그인\s*후\s*예약/i.test(html)) return true;
+  return false;
+}
+
+export async function loginSunsang24(sess: Session, cfg: BookingConfig, log: (m: string) => void, forceFresh = false): Promise<boolean> {
+  const id = cfg.sunsangLoginId?.trim();
+  const pw = cfg.sunsangLoginPassword;
+  if (!id || !pw) return false;
+  const loginBase = sunsangLoginBase(cfg.baseUrl);
+  const key = sunsangCredKey(loginBase, id, pw);
+
+  if (forceFresh) {
+    sunsangCookieCache.delete(key);
+  } else {
+    const cached = sunsangCookieCache.get(key);
+    if (cached && cached.expiresAt > Date.now() && cached.cookies.length > 0) {
+      sess.importCookies(cached.cookies);
+      log("선상24 로그인 세션을 적용했습니다.");
+      return true;
+    }
+  }
+
+  let task = sunsangLoginInflight.get(key);
+  if (!task) {
+    task = (async () => {
+      const loginSess = forceFresh ? sess : new Session(cfg.baseUrl);
+      loginSess.onSlow = sess.onSlow;
+      try {
+        await loginSess.request("GET", `${loginBase}/user/login`, { referer: `${cfg.baseUrl}/` });
+      } catch {
+        /* 로그인 페이지 사전 조회 실패는 무시하고 바로 로그인 시도 */
+      }
+      const r = await loginSess.request("POST", `${loginBase}/user/login/act`, {
+        body: `regist_type=EMAIL&login_id=${enc(id)}&login_password=${enc(pw)}&login_keep=1`,
+        ajax: true,
+        referer: `${loginBase}/user/login`,
+        headers: { origin: loginBase, accept: "application/json, text/javascript, */*; q=0.01" },
+      });
+      let j: any = null;
+      try {
+        j = JSON.parse(r.text.replace(/^\uFEFF/, "").trim());
+      } catch {
+        /* JSON 이 아님 */
+      }
+      if (!j || typeof j !== "object") {
+        throw new Error(`선상24 로그인 응답을 읽지 못했습니다 (HTTP ${r.status})`);
+      }
+      if (String(j.code) !== "200") {
+        throw new Error(`선상24 로그인 실패: ${j.message ? String(j.message) : `코드 ${j.code}`}`);
+      }
+      const cookies = loginSess.exportCookies();
+      if (!cookies.length) {
+        throw new Error("선상24 로그인은 성공 응답이었지만 로그인 쿠키를 받지 못했습니다");
+      }
+      if (sunsangCookieCache.size >= 20) {
+        const firstKey = sunsangCookieCache.keys().next().value;
+        if (firstKey) sunsangCookieCache.delete(firstKey);
+      }
+      sunsangCookieCache.set(key, { cookies, expiresAt: Date.now() + SUNSANG_COOKIE_TTL_MS });
+      return cookies;
+    })().finally(() => {
+      sunsangLoginInflight.delete(key);
+    });
+    sunsangLoginInflight.set(key, task);
+  }
+
+  const cookies = await task;
+  sess.importCookies(cookies);
+  log("선상24 자동 로그인 완료");
+  return true;
+}
+
 export async function prepareSunsang(sess: Session, cfg: BookingConfig, ship: SunShip, log: (m: string) => void): Promise<BookingResult> {
-  const page = await sess.request("GET", `/mypage/reservation_ready/${ship.scheduleNo}`, { referer: `${sess.base}/ship/schedule_fleet` });
-  const data = parseJsVar(page.text, "data");
+  const readyPath = `/mypage/reservation_ready/${ship.scheduleNo}`;
+  const readyReferer = `${sess.base}/ship/schedule_fleet`;
+  let page = await sess.request("GET", readyPath, { referer: readyReferer });
+  let data = parseJsVar(page.text, "data");
+  let form = parseForm(page.text, "form-reservation");
+
+  if (needsSunsangLogin(page.text, form, page.url)) {
+    if (!cfg.sunsangLoginId || !cfg.sunsangLoginPassword) {
+      throw new Error(`${ship.name}: 로그인이 필요한 예약입니다. 선상24 이메일·비밀번호를 입력하거나 SUNSANG24_ID / SUNSANG24_PASSWORD 환경변수를 설정해 주세요`);
+    }
+    log("선상24 로그인 상태 확인 필요 — 다시 로그인합니다.");
+    await loginSunsang24(sess, cfg, log, true);
+    page = await sess.request("GET", readyPath, { referer: readyReferer });
+    data = parseJsVar(page.text, "data");
+    form = parseForm(page.text, "form-reservation");
+    if (needsSunsangLogin(page.text, form, page.url)) {
+      throw new Error(`${ship.name}: 선상24 로그인 후에도 예약 화면이 열리지 않습니다 (이메일 계정 여부 또는 추가 본인인증을 확인해 주세요)`);
+    }
+  }
+
   if (!data || !data.schedule) throw new Error(`${ship.name}: 예약 화면 정보를 읽지 못했습니다${data?.message ? ` (${data.message})` : ""}`);
   if (typeof data.code !== "undefined") throw new Error(`${ship.name}: ${data.message ?? "예약 화면을 열 수 없습니다"}`);
   const sc = data.schedule;
@@ -1450,14 +1597,16 @@ export async function prepareSunsang(sess: Session, cfg: BookingConfig, ship: Su
   if (!SPECIES_WORDS.some((w) => fish.join(",").includes(w)) && !/주꾸미|쭈꾸미|갑오징어|쭈갑|낙지/.test(ship.fish)) {
     throw new SkipShip(`${ship.name}: 쭈꾸미/갑오징어/낙지 어종이 아니라 건너뜁니다 (${fish.join(", ") || ship.fish})`);
   }
-  if (sc.is_reservation_login) throw new Error(`${ship.name}: 로그인이 필요한 예약이라 지원하지 않습니다`);
-  if (sc.is_reservation_phone_auth) throw new Error(`${ship.name}: 휴대전화 인증이 필요한 예약이라 지원하지 않습니다`);
+  const jsPhoneAuthFalse = /\bvar\s+is_phone_auth\s*=\s*false\b/.test(page.text);
+  const jsPhoneAuthTrue = /\bvar\s+is_phone_auth\s*=\s*true\b/.test(page.text);
+  if (jsPhoneAuthFalse || (sc.is_reservation_phone_auth && !jsPhoneAuthTrue)) {
+    throw new Error(`${ship.name}: 휴대전화 인증이 필요한 예약이라 지원하지 않습니다`);
+  }
   const remain = Number(sc.remain_embarkation_num);
   if (!(remain >= cfg.people)) throw new Error(`${ship.name}: 남은 자리 ${remain}명 — 필요 ${cfg.people}명 (대기 예약은 지원하지 않습니다)`);
   const max = Number(sc.person_per_reservation);
   if (max > 0 && cfg.people > max) throw new Error(`${ship.name}: 1회 최대 예약 인원은 ${max}명입니다`);
 
-  const form = parseForm(page.text, "form-reservation");
   if (!form) throw new Error("예약 폼(#form-reservation)을 찾지 못했습니다");
   let seats: number[] = [];
   let seatNote = "좌석 선택 없는 배";
@@ -1500,6 +1649,9 @@ export async function prepareSunsang(sess: Session, cfg: BookingConfig, ship: Su
 class SkipShip extends Error {}
 
 async function runSunsang(job: Job, cfg: BookingConfig, sess: Session, log: (m: string) => void) {
+  if (cfg.sunsangLoginId && cfg.sunsangLoginPassword) {
+    await loginSunsang24(sess, cfg, log);
+  }
   const deadline = Date.now() + (cfg.maxPollMinutes ?? 10) * 60_000;
   const nextDelay = makePoller(cfg, log);
   const skipped = new Set<string>();
