@@ -7,7 +7,8 @@
 import { Router } from "express";
 import type { Request, Response, NextFunction } from "express";
 import { homeAgentStatus } from "../lib/home-agent";
-import { Session, getJob, listJobs, normalizeBase, startJobs, stopJob, validateConfigs } from "../lib/booking";
+import { Session, getJob, listJobs, loginSunsang24, normalizeBase, startJobs, stopJob, validateConfigs } from "../lib/booking";
+import type { BookingConfig } from "../lib/booking";
 import { detectSource, listConfiguredSources } from "../lib/fishing-source";
 
 export const bookingRouter = Router();
@@ -19,13 +20,45 @@ function guard(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+// 이메일은 앞 두 글자만 보이게 가린다 (예: ab***@gmail.com)
+const maskEmail = (s: string) => s.replace(/^(.{1,2})[^@]*(@.*)?$/, (_m, a: string, b?: string) => `${a}***${b ?? ""}`);
+
 bookingRouter.get("/booking/status", guard, (_req, res) => {
+  // 선상24 계정이 서버(환경변수)에 저장돼 있는지만 알려 준다. 아이디는 가려서, 비밀번호는 절대 내보내지 않는다.
+  const sunId = (process.env.SUNSANG24_ID ?? "").trim();
+  const sunPw = process.env.SUNSANG24_PASSWORD ?? "";
+  const sunOk = Boolean(sunId && sunPw);
   res.json({
-    mode: "test", // 최종 제출 기능은 아직 없음
+    mode: "test", // 실제 제출 여부는 작업을 만들 때 submit 값으로 정한다
     relay: Boolean(process.env.BOOKING_RELAY_URL && process.env.BOOKING_RELAY_TOKEN),
     home: homeAgentStatus(),
     keyRequired: false,
+    sunsangEnvConfigured: sunOk,
+    sunsangEnvId: sunOk ? maskEmail(sunId) : "",
   });
+});
+
+// 선상24 로그인 확인: 예약은 하지 않고 로그인만 해 본다. 이메일·비밀번호를 비우면 서버에 저장된 계정(SUNSANG24_ID / SUNSANG24_PASSWORD)을 쓴다.
+bookingRouter.post("/booking/sunsang-login-test", guard, async (req, res) => {
+  const rawId = typeof req.body?.id === "string" ? req.body.id.trim() : "";
+  const rawPw = typeof req.body?.password === "string" ? req.body.password : "";
+  const envId = (process.env.SUNSANG24_ID ?? "").trim();
+  const envPw = process.env.SUNSANG24_PASSWORD ?? "";
+  const id = rawId || (!rawPw ? envId : "");
+  const pw = rawPw || (id && id === envId ? envPw : "");
+  if (!id || !pw) {
+    res.status(400).json({ ok: false, error: "이메일과 비밀번호를 입력해 주세요 (서버에 저장된 선상24 계정도 없어요)" });
+    return;
+  }
+  try {
+    const base = "https://app.sunsang24.com";
+    const cfg = { baseUrl: base, sunsangLoginId: id, sunsangLoginPassword: pw } as BookingConfig;
+    await loginSunsang24(new Session(base), cfg, () => {}, true);
+    res.json({ ok: true });
+  } catch (e: any) {
+    // 오류 문구에는 비밀번호가 들어가지 않는다 (사이트가 준 안내 문구만)
+    res.json({ ok: false, error: String(e?.message ?? e).slice(0, 200) });
+  }
 });
 
 bookingRouter.get("/booking/jobs", guard, (_req, res) => {

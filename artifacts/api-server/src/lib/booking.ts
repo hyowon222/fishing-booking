@@ -616,7 +616,8 @@ export function serializeForm(form: { fields: FormField[] }): string {
       pairs.push([name, vals.find((x) => x.toUpperCase() === "Y") ?? vals[0] ?? "Y"]);
     }
   }
-  return pairs.map(([k, val]) => `${enc(k)}=${enc(val)}`).join("&");
+  // 브라우저는 속성값의 &amp; 같은 글자를 풀어서 보내므로 같은 방식으로 맞춘다
+  return pairs.map(([k, val]) => `${enc(decodeHtml(k))}=${enc(decodeHtml(val))}`).join("&");
 }
 
 const enc = (s: string) => encodeURIComponent(s).replace(/%20/g, "+");
@@ -896,12 +897,18 @@ const FAIL_WORDS = /(실패|오류|에러|불가|마감|초과|부족|이미|중
 const OK_WORDS = /(완료|접수|예약되|예약 되|등록되|신청되)/;
 
 const STEP_PAGE_RE = /popu[p2]\.step[23]\.php/i;
-const CONFIRM_DONE_RE = /STEP\s*0?[23][\s.]*예약\s*완료|예약이\s*완료|예약\s*접수\s*완료|예약완료\s*되었습니다/i;
+// 화면 위쪽의 "STEP 01. 예약1단계 · STEP 02. 예약확인 · STEP 03. 예약완료" 안내는 모든 단계 화면에 똑같이 있다.
+// 그래서 이 글자는 "예약이 끝났다"는 증거로 쓰지 않는다 (예약확인 화면에서도 '예약완료' 글자가 보이기 때문).
+const STEP_LABEL_RE = /STEP\s*0?\d\s*[.．]?\s*예약\s*(?:1\s*단계|확인|완료)/gi;
+const CONFIRM_DONE_RE = /예약이\s*(?:정상적으로\s*)?(?:완료|접수)|예약\s*접수\s*(?:가\s*)?완료|예약\s*완료\s*(?:가\s*)?(?:되었|됐)|정상적으로\s*(?:예약|접수)/;
 
-function extractBookingConfirm(plain: string): { hits: string[]; reservationNo?: string; hasDoneText: boolean } {
-  const hits = [...plain.matchAll(/(예약\s*번호|입금\s*(?:계좌|금액|기한|은행)|계좌\s*번호|예금주)[\s:：]*\S.{0,40}/g)].map((m) => m[0].trim());
-  const rsvMatch = /예약\s*번호[\s:：]*([A-Za-z0-9_-]{3,30})/.exec(plain);
-  return { hits, reservationNo: rsvMatch?.[1], hasDoneText: CONFIRM_DONE_RE.test(plain) };
+function extractBookingConfirm(plain: string): { hits: string[]; reservationNo?: string; hasDoneText: boolean; hasAccountNo: boolean } {
+  const body = plain.replace(STEP_LABEL_RE, " ");
+  const hits = [...body.matchAll(/(예약\s*번호|입금\s*(?:계좌|금액|기한|은행)|계좌\s*번호|예금주)[\s:：]*\S.{0,40}/g)].map((m) => m[0].trim());
+  const rsvMatch = /예약\s*번호[\s:：]*([A-Za-z0-9_-]{3,30})/.exec(body);
+  // 입금 계좌번호처럼 숫자가 길게 이어진 안내 (단순히 '입금계좌' 글자만 있는 경우는 제외)
+  const hasAccountNo = /(?:입금\s*계좌|계좌\s*번호)[\s:：]*[^\d]{0,12}\d{2,}[-\d]{4,}/.test(body);
+  return { hits, reservationNo: rsvMatch?.[1], hasDoneText: CONFIRM_DONE_RE.test(body), hasAccountNo };
 }
 
 // 더피싱 계열: 제출이 받아들여지면 사이트가 다음 단계(popup.step2.php / popu2.step2.php / popup.step3.php)로 보낸다. 안내창 문구가 있으면 그것으로도 판단한다.
@@ -965,6 +972,7 @@ async function submitThefishing(sess: Session, result: BookingResult, log: (m: s
           headers: { origin },
         });
         httpStatus = r2.status;
+        const msgBefore2 = message;
         const v2 = judgeThefishing(r2.url, r2.text);
         log(`최종 제출 응답: HTTP ${r2.status} · ${new URL(r2.url).pathname.split("/").slice(-1)[0] || "/"}${v2.message ? ` · ${v2.message.slice(0, 160)}` : ""}`);
         log(`최종 응답 요약: ${brief(r2.text)}`);
@@ -979,22 +987,33 @@ async function submitThefishing(sess: Session, result: BookingResult, log: (m: s
           curPage = STEP_PAGE_RE.test(r2.url) ? r2.text : step3Url ? (await sess.request("GET", step3Url, { referer: r2.url })).text : r2.text;
           if (step3Url) log(`최종 화면: ${new URL(step3Url).pathname.split("/").slice(-1)[0]} · ${brief(curPage)}`);
         } else {
-          state = "unknown";
           curUrl = r2.url;
           curPage = r2.text;
+          // 확정 요청의 응답 화면 자체가 완료 화면일 수도 있다: 예약번호(또는 입금 계좌번호)가 또렷하게 있고 확정 폼이 남아 있지 않을 때만 인정한다
+          const own = extractBookingConfirm(pageNotes(r2.text).plain);
+          if ((own.reservationNo || own.hasAccountNo) && !findStep2Form(r2.text)) message = msgBefore2;
+          else state = "unknown";
         }
       }
 
       const plain = pageNotes(curPage).plain;
       const info = extractBookingConfirm(plain);
       reservationNo = info.reservationNo;
-      if (state === "success" && (info.hits.length || info.hasDoneText || OK_WORDS.test(message))) {
+      // 마지막 화면이 3단계(popup.step3.php)면 사이트가 직접 완료 화면으로 보낸 것이다. 아직 1·2단계 화면(확정 폼이 그대로 있음)이면 접수된 것이 아니다.
+      const finalIsStep3 = /popup\.step3\.php/i.test(curUrl);
+      const stillConfirm = !finalIsStep3 && (/popup\.step[12]\.php/i.test(curUrl) || Boolean(findStep2Form(curPage)));
+      if (state === "success" && !stillConfirm && (finalIsStep3 || info.hits.length || info.hasDoneText || OK_WORDS.test(message))) {
         if (info.hits.length) message = [message, info.hits.slice(0, 4).join(" / ")].filter(Boolean).join(" · ");
+        else if (finalIsStep3) message = [message, "예약완료 화면(3단계)까지 확인했어요"].filter(Boolean).join(" · ");
       } else {
         state = "unknown";
-        const note = step2Form
-          ? "최종 확정 요청은 보냈지만 완료 화면에서 예약번호·입금 안내를 확인하지 못했어요"
-          : "다음 화면으로 이동했지만 예약번호·입금 안내가 보이지 않아 접수됐는지 확인할 수 없어요";
+        const note = stillConfirm
+          ? step2Form
+            ? "최종 확정 요청을 보냈지만 예약확인(2단계) 화면이 그대로예요 — 접수되지 않았을 수 있어요"
+            : "예약확인(2단계) 화면까지만 열렸고 확정 폼을 찾지 못해 최종 확정은 보내지 않았어요 — 접수되지 않았어요"
+          : step2Form
+            ? "최종 확정 요청은 보냈지만 완료 화면에서 예약번호·입금 안내를 확인하지 못했어요"
+            : "다음 화면으로 이동했지만 예약번호·입금 안내가 보이지 않아 접수됐는지 확인할 수 없어요";
         message = [message, note].filter(Boolean).join(" · ");
       }
     } catch (e: any) {
