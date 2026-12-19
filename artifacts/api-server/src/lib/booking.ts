@@ -1432,10 +1432,10 @@ export function parseJsVar(html: string, varName = "data"): any {
   return null;
 }
 
-export function buildSunsangPayload(form: { fields: FormField[] }, v: { people: number; name: string; phone: string; scheduleNo: string; seats?: number[] }): string {
+export function buildSunsangPayload(form: { fields: FormField[] }, v: { people: number; name: string; phone: string; scheduleNo: string; seats?: number[]; depositName?: string }): string {
   const m = /^(\d{3})(\d{3,4})(\d{4})$/.exec(v.phone.replace(/\D/g, ""));
   if (!m) throw new Error("휴대폰 번호 형식이 올바르지 않습니다");
-  const set: Record<string, string> = { ship_schedule_no: v.scheduleNo, person_count: String(v.people), name: v.name, deposit_name: "", phone1: m[1], phone2: m[2], phone3: m[3], memo: "", price_option: "" };
+  const set: Record<string, string> = { ship_schedule_no: v.scheduleNo, person_count: String(v.people), name: v.name, deposit_name: v.depositName ?? "", phone1: m[1], phone2: m[2], phone3: m[3], memo: "", price_option: "" };
   const pairs: [string, string][] = [];
   for (const f of form.fields) {
     if (f.type === "checkbox") {
@@ -1624,7 +1624,13 @@ export async function prepareSunsang(sess: Session, cfg: BookingConfig, ship: Su
     seatNote = (cfg.seatMode === "none" ? "좌석 선택이 필수인 배라 선미 쪽 자동 선택" : prefer.some((x) => seats.includes(x)) ? "지정 좌석 우선" : "선미 우선 자동 선택") + (pk.grouped ? " (붙어 앉는 자리)" : "") + " (선상24 좌석: 번호 구조로 추정)";
     log(`좌석 선택: ${seats.join(", ")}번`);
   }
-  const payload = buildSunsangPayload(form, { people: cfg.people, name: cfg.name, phone: cfg.phone, scheduleNo: ship.scheduleNo, seats });
+  const formAccountName = form.fields.find((f) => f.name === "name")?.value?.trim() ?? "";
+  let depositName = "";
+  if (formAccountName && formAccountName !== cfg.name) {
+    depositName = cfg.name;
+    log(`안내: 선상24 회원정보 이름("${formAccountName}")과 입력한 예약자명("${cfg.name}")이 다릅니다. 로그인 예약은 선상24 [마이페이지 → 내정보 수정]의 이름으로 접수되므로 입금자명에 "${cfg.name}"을 함께 기재합니다.`);
+  }
+  const payload = buildSunsangPayload(form, { people: cfg.people, name: cfg.name, phone: cfg.phone, scheduleNo: ship.scheduleNo, seats, depositName });
   const total = Number(sc.price) * cfg.people;
   const pay = data.payment;
   const depositTotal = Math.round((Number(sc.price) * cfg.people * (Number(pay?.deposit_rate) || 100)) / 100);
