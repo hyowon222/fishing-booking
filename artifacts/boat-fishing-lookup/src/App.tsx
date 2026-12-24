@@ -43,9 +43,10 @@ import TideTable from '@/components/tide-table';
 import AdminUsers from '@/components/admin-users';
 import CatchInsights from '@/components/catch-insights';
 import LoginPage from '@/components/login-page';
+import { clearSaved } from '@/lib/saved-query';
 import { AuthProvider, useAuth } from '@/lib/auth';
 import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
-import { Calendar } from '@/components/ui/calendar';
+import { JumpCalendar } from '@/components/jump-calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -452,12 +453,13 @@ function SearchForm({
                           </SheetHeader>
                           <p className="px-4 pt-1 text-xs text-muted-foreground">시작일과 종료일을 차례로 눌러요. 하루만이면 같은 날을 두 번 눌러요.</p>
                           <div className="flex justify-center py-2">
-                            <Calendar
+                            <JumpCalendar
                               mode="range"
                               locale={ko}
                               selected={pendingRange}
                               onSelect={setPendingRange}
                               defaultMonth={pendingRange?.from ?? today}
+                              minMonth={today}
                               numberOfMonths={1}
                               style={{ '--cell-size': '2.75rem' } as React.CSSProperties}
                             />
@@ -472,12 +474,13 @@ function SearchForm({
                   <Popover open={rangeOpen} onOpenChange={openRangePicker}>
                     <PopoverTrigger asChild>{dateButton}</PopoverTrigger>
                     <PopoverContent align="start" className="w-auto p-0">
-                      <Calendar
+                      <JumpCalendar
                         mode="range"
                         locale={ko}
                         selected={pendingRange}
                         onSelect={setPendingRange}
                         defaultMonth={pendingRange?.from ?? today}
+                        minMonth={today}
                         numberOfMonths={1}
                       />
                       {confirmBar}
@@ -1049,7 +1052,10 @@ function RoutedErrorBoundary({ children }: { children: ReactNode }) {
   return <ErrorBoundary resetKey={location}>{children}</ErrorBoundary>;
 }
 
-const clearQueryCache = () => queryClient.clear();
+const clearQueryCache = () => {
+  queryClient.clear();
+  clearSaved(); // 다른 계정이 같은 폰에서 로그인해도 이전 기록이 보이지 않게
+};
 
 function Gate() {
   const { user } = useAuth();

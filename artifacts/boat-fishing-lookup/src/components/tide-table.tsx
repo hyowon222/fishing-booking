@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, RefreshCw, Star, Waves } from 'lucide-react';
+import { ArrowLeft, Plus, RefreshCw, Star, Waves } from 'lucide-react';
 
 type TideEvent = { time: string; height: number | null; delta: number | null };
 type TideDay = {
@@ -27,7 +27,26 @@ type TideMonth = {
 };
 
 const NOW = new Date();
-const YEARS = [NOW.getFullYear(), NOW.getFullYear() + 1];
+// 물때 화면이 처음 여는 연도. 해가 지나면 그해가 기본이 된다.
+const DEFAULT_YEAR = Math.max(2027, NOW.getFullYear());
+const MAX_YEAR = 2035; // 서버가 받는 가장 늦은 연도
+// '연도 추가'로 늘린 마지막 연도는 이 기기에 기억해 둔다.
+const LAST_YEAR_KEY = 'badajari.tide.lastYear.v1';
+function loadLastYear(): number {
+  try {
+    const saved = Number(window.localStorage.getItem(LAST_YEAR_KEY));
+    return Number.isInteger(saved) && saved > DEFAULT_YEAR && saved <= MAX_YEAR ? saved : DEFAULT_YEAR;
+  } catch {
+    return DEFAULT_YEAR;
+  }
+}
+function saveLastYear(year: number) {
+  try {
+    window.localStorage.setItem(LAST_YEAR_KEY, String(year));
+  } catch {
+    /* 저장 실패는 무시 */
+  }
+}
 const MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const DEFAULT_PORTS = ['삼길포', '대천항', '신진도', '오천항', '마검포'];
 const NO_DATA = '데이터 없음';
@@ -96,8 +115,10 @@ function weekdayClass(weekday: string) {
 
 export default function TideTable({ onBack }: { onBack: () => void }) {
   const [port, setPort] = useState('삼길포');
-  const [year, setYear] = useState(NOW.getFullYear());
-  const [month, setMonth] = useState(NOW.getMonth() + 1);
+  const [year, setYear] = useState(DEFAULT_YEAR);
+  // 기본 연도가 아직 오지 않았으면 1월부터, 올해면 이번 달부터
+  const [month, setMonth] = useState(NOW.getFullYear() === DEFAULT_YEAR ? NOW.getMonth() + 1 : 1);
+  const [lastYear, setLastYear] = useState(loadLastYear);
   const [data, setData] = useState<TideMonth | null>(null);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState('');
@@ -131,6 +152,20 @@ export default function TideTable({ onBack }: { onBack: () => void }) {
     return () => controller.abort();
   }, [port, year, month, reloadKey]);
 
+  const firstYear = Math.min(NOW.getFullYear(), DEFAULT_YEAR);
+  const years = Array.from({ length: lastYear - firstYear + 1 }, (_, i) => firstYear + i);
+  const addYear = () => {
+    const next = lastYear + 1;
+    setLastYear(next);
+    saveLastYear(next);
+    setYear(next);
+  };
+  const removeYear = () => {
+    const next = lastYear - 1;
+    setLastYear(next);
+    saveLastYear(next);
+    if (year > next) setYear(next);
+  };
   const ports = data?.ports?.length ? data.ports : DEFAULT_PORTS;
   const toggle = (list: string[], value: string) => (list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
   const allDays = data?.days ?? [];
@@ -185,11 +220,21 @@ export default function TideTable({ onBack }: { onBack: () => void }) {
           </div>
           <div className="flex flex-wrap items-center gap-2" data-testid="tide-year-select">
             <span className="w-12 text-xs font-bold text-muted-foreground">연도</span>
-            {YEARS.map((value) => (
-              <button key={value} type="button" onClick={() => setYear(value)} className={chip(year === value)}>
+            {years.map((value) => (
+              <button key={value} type="button" onClick={() => setYear(value)} className={chip(year === value)} aria-pressed={year === value} data-testid={`tide-year-${value}`}>
                 {value}년
               </button>
             ))}
+            {lastYear < MAX_YEAR ? (
+              <button type="button" onClick={addYear} className="flex items-center gap-1 rounded-full border border-dashed border-primary/50 px-3.5 py-2 text-sm font-semibold text-primary hover:bg-primary/10" data-testid="tide-year-add">
+                <Plus size={14} /> {lastYear + 1}년 추가
+              </button>
+            ) : null}
+            {lastYear > DEFAULT_YEAR ? (
+              <button type="button" onClick={removeYear} className="rounded-full px-2 py-2 text-xs font-semibold text-muted-foreground underline underline-offset-2" data-testid="tide-year-remove">
+                {lastYear}년 빼기
+              </button>
+            ) : null}
           </div>
           <div className="flex items-start gap-2" data-testid="tide-month-select">
             <span className="w-12 shrink-0 pt-2 text-xs font-bold text-muted-foreground">월</span>

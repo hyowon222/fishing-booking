@@ -1,5 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, ChevronDown, ClipboardPaste, ExternalLink, Fish, LoaderCircle, Plus, Star, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { ArrowLeft, ChevronDown, ClipboardPaste, ExternalLink, Fish, LoaderCircle, Plus, RefreshCw, Star, Trash2, X } from 'lucide-react';
+import MyTrips from '@/components/my-trips';
+import { call } from '@/lib/catch-api';
+import { clearSaved, useSavedQuery } from '@/lib/saved-query';
 
 type Report = { id: number; date: string; port: string; vessel: string; species: string; count: number | null; note: string; markedGood: boolean; source: string };
 // 저장된 출처에서 원문 주소를 만든다 (네이버 글, 사이트 조황 게시판)
@@ -33,19 +37,17 @@ type Tally = Array<{ label: string; days: number }>;
 type Insights = { from: string; to: string; totalReports: number; days: GoodDay[]; byMulddae: Tally; byFlow: Tally; byPort: Tally; byRange: Tally; byLunarMonth: Tally; byLunarPart: Tally; topPercent: number };
 
 const PORTS = ['삼길포', '대천항', '신진도', '오천항', '마검포'];
-const YEAR = new Date().getFullYear();
+// 9월 전까지는 지난 시즌(9~11월)을 기본으로 보여 준다 (새해가 되어도 빈 화면이 되지 않게)
+const SEASON_YEAR = new Date().getMonth() >= 8 ? new Date().getFullYear() : new Date().getFullYear() - 1;
+// 다른 메뉴에 갔다 와도 보던 조건 그대로 (앱을 새로 열면 처음 값)
+let lastView = { tab: 'good' as 'good' | 'mine', from: `${SEASON_YEAR}-09-01`, to: `${SEASON_YEAR}-11-30`, port: '', top: 20 };
+// 저장해 둔 결과가 이 시간보다 오래됐을 때만 다시 받는다. 기록을 바꾸거나 '새로고침'을 누르면 바로 받는다.
+const STALE_MS = 6 * 60 * 60 * 1000;
 const todayIso = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 const input = 'h-11 w-full rounded-lg border border-input bg-background px-3 text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/15';
-
-async function call(path: string, init?: RequestInit) {
-  const res = await fetch(`/api/catch${path}`, { ...init, headers: { 'content-type': 'application/json' } });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error ?? `오류 (${res.status})`);
-  return body;
-}
 
 function Tallies({ title, items }: { title: string; items: Tally }) {
   return (
@@ -67,14 +69,13 @@ function Tallies({ title, items }: { title: string; items: Tally }) {
 }
 
 export default function CatchInsights({ onBack }: { onBack: () => void }) {
-  const [from, setFrom] = useState(`${YEAR}-09-01`);
-  const [to, setTo] = useState(`${YEAR}-11-30`);
-  const [port, setPort] = useState('');
-  const [top, setTop] = useState(20);
-  const [data, setData] = useState<Insights | null>(null);
-  const [reports, setReports] = useState<Report[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [tab, setTab] = useState(lastView.tab);
+  const [from, setFrom] = useState(lastView.from);
+  const [to, setTo] = useState(lastView.to);
+  const [port, setPort] = useState(lastView.port);
+  const [top, setTop] = useState(lastView.top);
   const [error, setError] = useState('');
+  const queryClient = useQueryClient();
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ date: todayIso(), port: '삼길포', vessel: '', species: '', count: '', note: '', markedGood: false });
   const [saving, setSaving] = useState(false);
@@ -88,25 +89,24 @@ export default function CatchInsights({ onBack }: { onBack: () => void }) {
   const [parsedSkipped, setParsedSkipped] = useState(0);
   const [notice, setNotice] = useState('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const q = new URLSearchParams({ from, to, top: String(top) });
-      if (port) q.set('port', port);
-      const [ins, list] = await Promise.all([call(`/insights?${q}`), call(`/reports?from=${from}&to=${to}`)]);
-      setData(ins);
-      setReports(list.reports);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [from, to, port, top]);
-
   useEffect(() => {
-    void load();
-  }, [load]);
+    lastView = { tab, from, to, port, top };
+  }, [tab, from, to, port, top]);
+
+  const q = new URLSearchParams({ from, to, top: String(top) });
+  if (port) q.set('port', port);
+  const insights = useSavedQuery<Insights>({ group: 'catch.insights.', params: q.toString(), queryKey: ['catch', 'insights', q.toString()], queryFn: () => call(`/insights?${q}`), staleMs: STALE_MS });
+  const list = useSavedQuery<{ reports: Report[] }>({ group: 'catch.reports.', params: `${from}_${to}`, queryKey: ['catch', 'reports', from, to], queryFn: () => call(`/reports?from=${from}&to=${to}`), staleMs: STALE_MS });
+  const data = insights.data ?? null;
+  const reports = list.data?.reports ?? [];
+  const loading = insights.isFetching || list.isFetching;
+  const loadError = insights.error ?? list.error;
+  // 기록이 바뀌었거나 새로고침을 눌렀을 때: 저장본을 버리고 다시 받는다
+  const load = async () => {
+    setError('');
+    clearSaved('catch.');
+    await queryClient.invalidateQueries({ queryKey: ['catch'] });
+  };
 
   const collect = async () => {
     setCollecting(true);
@@ -212,8 +212,25 @@ export default function CatchInsights({ onBack }: { onBack: () => void }) {
       <div className="flex items-center gap-2">
         <button type="button" onClick={onBack} className="rounded-lg p-1.5 hover:bg-muted" aria-label="뒤로"><ArrowLeft size={18} /></button>
         <Fish size={18} className="text-primary" />
-        <h2 className="text-lg font-bold">조황 좋았던 날</h2>
-        {loading && <LoaderCircle size={16} className="animate-spin text-muted-foreground" />}
+        <h2 className="text-lg font-bold">조황</h2>
+        {tab === 'good' && loading && <LoaderCircle size={16} className="animate-spin text-muted-foreground" />}
+      </div>
+
+      <div className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-muted/50 p-1" role="tablist">
+        {([['good', '좋았던 날'], ['mine', '내 출조 기록']] as const).map(([id, label]) => (
+          <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)} className={`h-10 rounded-lg text-sm font-bold ${tab === id ? 'bg-card text-primary shadow-sm' : 'text-muted-foreground'}`} data-testid={`catch-tab-${id}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'mine' ? <MyTrips /> : (
+      <>
+      <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span data-testid="catch-updated">{insights.dataUpdatedAt ? `${new Date(insights.dataUpdatedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 기준` : loading ? '불러오는 중이에요…' : ''}</span>
+        <button type="button" onClick={() => void load()} disabled={loading} className="flex items-center gap-1 rounded-lg border border-input px-2.5 py-1.5 font-semibold disabled:opacity-50" data-testid="button-catch-reload">
+          <RefreshCw size={12} className={loading ? 'animate-spin' : undefined} /> 새로고침
+        </button>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -244,10 +261,10 @@ export default function CatchInsights({ onBack }: { onBack: () => void }) {
         </label>
       </div>
 
-      {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+      {(error || loadError) && <p className="text-sm text-destructive" role="alert">{error || loadError?.message}</p>}
 
       {data && (
-        <>
+        <div className={`space-y-4 ${insights.isPlaceholderData ? 'opacity-50' : ''}`}>
           <div className="grid grid-cols-2 gap-2">
             <div className="rounded-xl border border-border bg-card p-3"><div className="text-xs text-muted-foreground">기록</div><div className="text-xl font-bold">{data.totalReports}건</div></div>
             <div className="rounded-xl border border-border bg-card p-3"><div className="text-xs text-muted-foreground">조황 좋았던 날</div><div className="text-xl font-bold text-primary">{data.days.length}일</div></div>
@@ -292,7 +309,7 @@ export default function CatchInsights({ onBack }: { onBack: () => void }) {
               </div>
             ))}
           </div>
-        </>
+        </div>
       )}
 
       <div className="rounded-xl border border-border bg-card p-3">
@@ -381,6 +398,8 @@ export default function CatchInsights({ onBack }: { onBack: () => void }) {
             );
           })}
         </div>
+      )}
+      </>
       )}
     </main>
   );

@@ -6,8 +6,10 @@
  *  - 조회는 줄을 세워 한 번에 하나씩, 사이에 간격을 두고 보낸다.
  *  - 재시도·중계 우회는 하지 않는다. 실패하면 잠시 쉬고 "불러오지 못했습니다"로 알린다.
  *  - 물때는 천문 데이터라 성공한 월은 하루 동안 캐시한다.
+ *  - 서버가 잠들었다 깨도 다시 받지 않도록 DB 에도 남긴다. 달이 끝난 뒤 받은 자료는 더 바뀌지 않으므로 계속 쓴다.
  *  - 값이 없으면 지어내지 않는다. 비어 있는 달은 status="unpublished", 칸 단위 값이 없으면 null.
  */
+import { pool } from "@workspace/db";
 import { logger } from "./logger";
 import { parseTideMonthHtml, type TideDay } from "./tide-parser";
 
@@ -121,6 +123,79 @@ async function loadMonth(port: string, year: number, month: number): Promise<Tid
   return build(port, year, month, "ok", null, days);
 }
 
+// ---- DB 저장본. DB 가 안 되더라도 물때 조회는 계속돼야 하므로 모든 오류는 경고만 남기고 넘어간다.
+let storeReady: Promise<void> | null = null;
+function ensureStore(): Promise<void> {
+  storeReady ??= pool
+    .query(
+      `CREATE TABLE IF NOT EXISTS tide_months (
+         port text NOT NULL,
+         ym text NOT NULL,
+         payload jsonb NOT NULL,
+         PRIMARY KEY (port, ym)
+       )`,
+    )
+    .then(() => undefined)
+    .catch((err) => {
+      storeReady = null;
+      throw err;
+    });
+  return storeReady;
+}
+const ymOf = (year: number, month: number) => `${year}-${String(month).padStart(2, "0")}`;
+
+async function readStore(port: string, year: number, month: number): Promise<TideMonth | null> {
+  try {
+    await ensureStore();
+    const r = await pool.query("SELECT payload FROM tide_months WHERE port = $1 AND ym = $2", [port, ymOf(year, month)]);
+    return (r.rows[0]?.payload as TideMonth | undefined) ?? null;
+  } catch (err) {
+    logger.warn({ err }, "[tide-table] 저장본 읽기 실패");
+    return null;
+  }
+}
+async function writeStore(value: TideMonth): Promise<void> {
+  try {
+    await ensureStore();
+    await pool.query(
+      "INSERT INTO tide_months (port, ym, payload) VALUES ($1, $2, $3) ON CONFLICT (port, ym) DO UPDATE SET payload = EXCLUDED.payload",
+      [value.port, ymOf(value.year, value.month), JSON.stringify(value)],
+    );
+  } catch (err) {
+    logger.warn({ err }, "[tide-table] 저장본 쓰기 실패");
+  }
+}
+
+// 저장본을 다시 받지 않고 써도 되는지: 달이 끝난 뒤(한국 시간) 받은 것이거나, 받은 지 하루가 안 된 것
+export function isStoredFresh(stored: Pick<TideMonth, "fetchedAt" | "year" | "month">, now = Date.now()): boolean {
+  const fetched = Date.parse(stored.fetchedAt);
+  if (!Number.isFinite(fetched)) return false;
+  const monthEnd = Date.UTC(stored.year, stored.month, 1) - 9 * 60 * 60 * 1000;
+  return fetched >= monthEnd || now - fetched < CACHE_OK_MS;
+}
+
+async function resolveMonth(port: string, year: number, month: number, key: string): Promise<TideMonth> {
+  const remember = (value: TideMonth, ttl: number) => {
+    cache.set(key, { expiresAt: Date.now() + ttl, value });
+    return value;
+  };
+  const stored = await readStore(port, year, month);
+  if (stored && isStoredFresh(stored)) return remember(stored, CACHE_OK_MS);
+  try {
+    const value = await enqueue(() => loadMonth(port, year, month));
+    if (value.status === "ok") {
+      await writeStore(value);
+      return remember(value, CACHE_OK_MS);
+    }
+    // 전에 받아 둔 자료가 있으면 "아직 없음"으로 덮지 않는다
+    return remember(stored ?? value, CACHE_UNPUBLISHED_MS);
+  } catch (error) {
+    logger.warn({ err: error }, `[tide-table] ${key} 조회 실패`);
+    const value = stored ?? build(port, year, month, "error", `물때 정보를 불러오지 못했습니다 (${describeError(error)}).`, []);
+    return remember(value, CACHE_ERROR_MS);
+  }
+}
+
 export async function getTideMonth(port: string, year: number, month: number): Promise<TideMonth> {
   if (!(port in TIDE_PORT_IDS)) throw new RangeError(`지원하지 않는 항구: ${port}`);
 
@@ -130,21 +205,9 @@ export async function getTideMonth(port: string, year: number, month: number): P
   const running = inflight.get(key);
   if (running) return running;
 
-  const promise = enqueue(() => loadMonth(port, year, month))
-    .then((value) => {
-      const ttl = value.status === "ok" ? CACHE_OK_MS : CACHE_UNPUBLISHED_MS;
-      cache.set(key, { expiresAt: Date.now() + ttl, value });
-      return value;
-    })
-    .catch((error: unknown) => {
-      logger.warn({ err: error }, `[tide-table] ${key} 조회 실패`);
-      const value = build(port, year, month, "error", `물때 정보를 불러오지 못했습니다 (${describeError(error)}).`, []);
-      cache.set(key, { expiresAt: Date.now() + CACHE_ERROR_MS, value });
-      return value;
-    })
-    .finally(() => {
-      inflight.delete(key);
-    });
+  const promise = resolveMonth(port, year, month, key).finally(() => {
+    inflight.delete(key);
+  });
   inflight.set(key, promise);
   return promise;
 }

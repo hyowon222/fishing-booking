@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ko } from 'date-fns/locale';
 import { CalendarDays } from 'lucide-react';
-import { Calendar } from '@/components/ui/calendar';
+import { JumpCalendar } from '@/components/jump-calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -68,12 +68,13 @@ export function DateMultiPicker({
     </div>
   );
   const calendar = (big: boolean) => (
-    <Calendar
+    <JumpCalendar
       mode="multiple"
       locale={ko}
       selected={pending}
       onSelect={select}
       defaultMonth={pending[0] ?? today}
+      minMonth={today}
       disabled={{ before: today }}
       numberOfMonths={1}
       style={big ? ({ '--cell-size': '2.75rem' } as React.CSSProperties) : undefined}
