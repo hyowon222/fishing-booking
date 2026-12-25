@@ -1,0 +1,204 @@
+From d0b442210266a1db8d774b18e41b6861af17decd Mon Sep 17 00:00:00 2001
+From: Claude <claude@example.com>
+Date: Fri, 25 Dec 2026 13:07:50 +0900
+Subject: [PATCH] =?UTF-8?q?=EC=A1=B0=ED=99=A9=20=EB=A9=94=EB=89=B4?=
+ =?UTF-8?q?=EC=9D=98=20=EB=82=A0=EC=A7=9C=20=EC=9E=85=EB=A0=A5=EC=9D=84=20?=
+ =?UTF-8?q?=EC=A1=B0=ED=9A=8C=C2=B7=EC=9E=90=EB=8F=99=20=EC=98=88=EC=95=BD?=
+ =?UTF-8?q?=EA=B3=BC=20=EA=B0=99=EC=9D=80=20=EB=8B=AC=EB=A0=A5=EC=9C=BC?=
+ =?UTF-8?q?=EB=A1=9C=20=ED=86=B5=EC=9D=BC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 내 출조 기록, 좋았던 날 기간, 조황 기록 추가에 적용
+- 지난 날짜와 지난 연도도 고를 수 있음
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01LB69okZMonfeYsncBkyGS5
+---
+ .../src/components/catch-insights.tsx         |  7 +-
+ .../src/components/date-picker.tsx            | 95 +++++++++++++++++++
+ .../src/components/jump-calendar.tsx          |  5 +-
+ .../src/components/my-trips.tsx               |  3 +-
+ 4 files changed, 104 insertions(+), 6 deletions(-)
+ create mode 100644 artifacts/boat-fishing-lookup/src/components/date-picker.tsx
+
+diff --git a/artifacts/boat-fishing-lookup/src/components/catch-insights.tsx b/artifacts/boat-fishing-lookup/src/components/catch-insights.tsx
+index f61502e..e514343 100644
+--- a/artifacts/boat-fishing-lookup/src/components/catch-insights.tsx
++++ b/artifacts/boat-fishing-lookup/src/components/catch-insights.tsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useState } from 'react';
+ import { useQueryClient } from '@tanstack/react-query';
+ import { ArrowLeft, ChevronDown, ClipboardPaste, ExternalLink, Fish, LoaderCircle, Plus, RefreshCw, Star, Trash2, X } from 'lucide-react';
++import { DatePicker } from '@/components/date-picker';
+ import MyTrips from '@/components/my-trips';
+ import { call } from '@/lib/catch-api';
+ import { clearSaved, useSavedQuery } from '@/lib/saved-query';
+@@ -246,8 +247,8 @@ export default function CatchInsights({ onBack }: { onBack: () => void }) {
+       </div>
+ 
+       <div className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-card p-3 sm:grid-cols-4">
+-        <label className="text-xs text-muted-foreground">시작<input type="date" className={`${input} mt-1`} value={from} onChange={(e) => setFrom(e.target.value)} /></label>
+-        <label className="text-xs text-muted-foreground">끝<input type="date" className={`${input} mt-1`} value={to} onChange={(e) => setTo(e.target.value)} /></label>
++        <div className="text-xs text-muted-foreground">시작<div className="mt-1"><DatePicker title="시작 날짜" value={from} onChange={setFrom} testId="input-catch-from" /></div></div>
++        <div className="text-xs text-muted-foreground">끝<div className="mt-1"><DatePicker title="끝 날짜" value={to} onChange={setTo} testId="input-catch-to" /></div></div>
+         <label className="text-xs text-muted-foreground">항구
+           <select className={`${input} mt-1`} value={port} onChange={(e) => setPort(e.target.value)}>
+             <option value="">전체</option>
+@@ -319,7 +320,7 @@ export default function CatchInsights({ onBack }: { onBack: () => void }) {
+         {adding && (
+           <form onSubmit={save} className="mt-3 space-y-2">
+             <div className="grid grid-cols-2 gap-2">
+-              <input type="date" className={input} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} data-testid="input-report-date" />
++              <DatePicker title="조황 날짜" value={form.date} onChange={(date) => setForm((f) => ({ ...f, date }))} testId="input-report-date" />
+               <select className={input} value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })}>{PORTS.map((p) => <option key={p}>{p}</option>)}</select>
+               <input className={input} placeholder="배 이름 (선택)" value={form.vessel} onChange={(e) => setForm({ ...form, vessel: e.target.value })} />
+               <input className={input} placeholder="어종 (예: 쭈꾸미)" value={form.species} onChange={(e) => setForm({ ...form, species: e.target.value })} />
+diff --git a/artifacts/boat-fishing-lookup/src/components/date-picker.tsx b/artifacts/boat-fishing-lookup/src/components/date-picker.tsx
+new file mode 100644
+index 0000000..1bd30d5
+--- /dev/null
++++ b/artifacts/boat-fishing-lookup/src/components/date-picker.tsx
+@@ -0,0 +1,95 @@
++import { useState } from 'react';
++import { ko } from 'date-fns/locale';
++import { CalendarDays } from 'lucide-react';
++import { JumpCalendar } from '@/components/jump-calendar';
++import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
++import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
++import { useIsMobile } from '@/hooks/use-mobile';
++
++// 하루를 고르는 달력. 조회·자동 예약 달력과 같은 모양이고, 지난 날짜도 고를 수 있다.
++const toIso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
++const fromIso = (s: string) => {
++  const [y, m, d] = s.split('-').map(Number);
++  return new Date(y!, m! - 1, d!);
++};
++const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
++const label = (s: string) => {
++  const d = fromIso(s);
++  return `${d.getFullYear()}. ${d.getMonth() + 1}. ${d.getDate()} (${WEEKDAYS[d.getDay()]})`;
++};
++const FIRST_YEAR = 2020; // 서버가 받는 가장 이른 연도
++
++export function DatePicker({ value, onChange, title, testId }: { value: string; onChange: (date: string) => void; title: string; testId: string }) {
++  const isMobile = useIsMobile();
++  const [open, setOpen] = useState(false);
++  const [pending, setPending] = useState<Date | undefined>();
++
++  const openPicker = (next: boolean) => {
++    if (next) setPending(value ? fromIso(value) : undefined);
++    setOpen(next);
++  };
++  const confirm = () => {
++    if (pending) onChange(toIso(pending));
++    setOpen(false);
++  };
++
++  const button = (
++    <button
++      type="button"
++      onClick={isMobile ? () => openPicker(true) : undefined}
++      className="flex h-11 w-full items-center justify-between gap-1 rounded-lg border border-input bg-background px-3 text-sm text-foreground outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/15"
++      aria-label={`${title} ${value ? label(value) : ''}`}
++      data-testid={testId}
++      data-value={value}
++    >
++      <span className="truncate">{value ? label(value) : <span className="text-muted-foreground">날짜 선택</span>}</span>
++      <CalendarDays size={15} className="shrink-0 text-muted-foreground" />
++    </button>
++  );
++  const bar = (
++    <div className="flex items-center justify-between gap-2 border-t border-border p-3">
++      <p className="text-xs text-muted-foreground">{pending ? label(toIso(pending)) : '날짜를 눌러 선택하세요'}</p>
++      <button type="button" onClick={confirm} className="rounded-lg bg-primary px-4 py-2 text-sm font-bold text-primary-foreground transition sm:px-3 sm:py-1.5 sm:text-xs" data-testid={`${testId}-confirm`}>
++        확인
++      </button>
++    </div>
++  );
++  const calendar = (big: boolean) => (
++    <JumpCalendar
++      mode="single"
++      locale={ko}
++      selected={pending}
++      onSelect={(d: Date | undefined) => d && setPending(d)}
++      defaultMonth={pending ?? new Date()}
++      pastYears={new Date().getFullYear() - FIRST_YEAR}
++      numberOfMonths={1}
++      style={big ? ({ '--cell-size': '2.75rem' } as React.CSSProperties) : undefined}
++    />
++  );
++
++  if (isMobile) {
++    return (
++      <>
++        {button}
++        <Sheet open={open} onOpenChange={(o) => { if (!o) setOpen(false); }}>
++          <SheetContent side="bottom" className="max-h-[100dvh] overflow-y-auto rounded-t-2xl px-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]" data-testid={`${testId}-sheet`}>
++            <SheetHeader className="px-4 text-left">
++              <SheetTitle>{title}</SheetTitle>
++            </SheetHeader>
++            <div className="flex justify-center py-2">{calendar(true)}</div>
++            {bar}
++          </SheetContent>
++        </Sheet>
++      </>
++    );
++  }
++  return (
++    <Popover open={open} onOpenChange={openPicker}>
++      <PopoverTrigger asChild>{button}</PopoverTrigger>
++      <PopoverContent align="start" className="w-auto p-0">
++        {calendar(false)}
++        {bar}
++      </PopoverContent>
++    </Popover>
++  );
++}
+diff --git a/artifacts/boat-fishing-lookup/src/components/jump-calendar.tsx b/artifacts/boat-fishing-lookup/src/components/jump-calendar.tsx
+index 46c743c..c609adb 100644
+--- a/artifacts/boat-fishing-lookup/src/components/jump-calendar.tsx
++++ b/artifacts/boat-fishing-lookup/src/components/jump-calendar.tsx
+@@ -20,14 +20,15 @@ function CaptionButton({ children, className, ...rest }: ComponentProps<'span'>)
+ const cell = 'h-12 rounded-lg border text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-35';
+ const tone = (on: boolean) => (on ? 'border-primary bg-primary text-primary-foreground' : 'border-input bg-background hover:bg-muted');
+ 
+-export function JumpCalendar({ defaultMonth, minMonth, ...props }: ComponentProps<typeof Calendar> & { minMonth?: Date }) {
++export function JumpCalendar({ defaultMonth, minMonth, pastYears = 0, ...props }: ComponentProps<typeof Calendar> & { minMonth?: Date; pastYears?: number }) {
+   const [month, setMonth] = useState<Date>(() => defaultMonth ?? new Date());
+   // null 이면 달력, 숫자면 그 해의 월을 고르는 중
+   const [pickYear, setPickYear] = useState<number | null>(null);
+ 
+   if (pickYear !== null) {
+     const thisYear = new Date().getFullYear();
+-    const years = [...new Set([thisYear, thisYear + 1, thisYear + 2, month.getFullYear()])].sort();
++    const past = Array.from({ length: pastYears }, (_, i) => thisYear - pastYears + i);
++    const years = [...new Set([...past, thisYear, thisYear + 1, thisYear + 2, month.getFullYear()])].sort();
+     return (
+       <div className="p-3 [--cell-size:2rem]" style={{ ...(props.style as CSSProperties | undefined), width: 'calc(var(--cell-size) * 7 + 1.5rem)' }} data-testid="month-picker">
+         <p className="mb-2 text-center text-sm font-bold">년도와 월을 골라 주세요</p>
+diff --git a/artifacts/boat-fishing-lookup/src/components/my-trips.tsx b/artifacts/boat-fishing-lookup/src/components/my-trips.tsx
+index 37afdfc..8725f4f 100644
+--- a/artifacts/boat-fishing-lookup/src/components/my-trips.tsx
++++ b/artifacts/boat-fishing-lookup/src/components/my-trips.tsx
+@@ -2,6 +2,7 @@
+ import { useEffect, useRef, useState, type FormEvent } from 'react';
+ import { useQueryClient } from '@tanstack/react-query';
+ import { LoaderCircle, Pencil, RefreshCw, Trash2 } from 'lucide-react';
++import { DatePicker } from '@/components/date-picker';
+ import { useAuth } from '@/lib/auth';
+ import { call } from '@/lib/catch-api';
+ import { clearSaved, useSavedQuery } from '@/lib/saved-query';
+@@ -199,7 +200,7 @@ export default function MyTrips() {
+       <form ref={formRef} onSubmit={submit} className="scroll-mt-3 space-y-2 rounded-xl border border-border bg-card p-3">
+         <div className="text-sm font-bold">{editing === null ? '출조 기록하기' : '기록 고치기'}</div>
+         <div className="grid grid-cols-2 gap-2">
+-          <label className="text-xs text-muted-foreground">출조 날짜<input type="date" required className={`${input} mt-1`} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} data-testid="trip-date" /></label>
++          <div className="text-xs text-muted-foreground">출조 날짜<div className="mt-1"><DatePicker title="출조 날짜" value={form.date} onChange={(date) => setForm((f) => ({ ...f, date }))} testId="trip-date" /></div></div>
+           <label className="text-xs text-muted-foreground">항구
+             <select className={`${input} mt-1`} value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} data-testid="trip-port">
+               {PORTS.map((p) => <option key={p}>{p}</option>)}
+-- 
+2.43.0
+
